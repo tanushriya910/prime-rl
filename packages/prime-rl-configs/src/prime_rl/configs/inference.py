@@ -7,7 +7,7 @@ from pydantic import ConfigDict, Field, model_validator
 from pydantic_config import BaseConfig
 
 from prime_rl.configs.shared import EnvVars, LogConfig, SlurmConfig
-from prime_rl.utils.config import find_package_resource
+from prime_rl.utils.config import default_output_dir, find_package_resource
 from prime_rl.utils.parsers import resolve_reasoning_parser, resolve_tool_call_parser
 
 # TODO: Set thinking/ solution budget
@@ -111,14 +111,9 @@ class VllmConfig(BaseConfig):
     enable_lora: bool = False
     """Enable LoRA."""
 
-    max_loras: int = 8
-    """Maximum number of LoRAs."""
-
-    # TODO: The default value is very high because our areal impl for lora isn't ideal
-    # We add a lora with the same name instead of changing weights inplace
-    # Because we dont cancel requests that are past max_async, these requests could be using a LoRA that gets unloaded which will crash the inference server
-    max_cpu_loras: int = 100
-    """Maximum number of LoRAs on CPU."""
+    max_loras: int = 1
+    """Maximum number of concurrently served LoRAs. prime-rl serves one adapter and reloads
+    it in place every policy version (same name, same lora_int_id), so one slot suffices."""
 
     max_lora_rank: int | None = None
     """Maximum LoRA rank. Rounded up to the nearest value vLLM accepts."""
@@ -467,7 +462,7 @@ class InferenceConfig(BaseConfig):
     """Run the lm_head projection in fp32 via a native bf16×bf16 → fp32 GEMM (``torch.mm`` with ``out_dtype=torch.float32``). Stabilizes logprob precision under FP8/bf16 inference, matching SGLang's ``--enable-fp32-lm-head``. Implemented as a monkey-patch over vLLM's LogitsProcessor, activated by setting ``additional_config["fp32_lm_head"] = True`` on the vLLM config."""
 
     enable_fp32_router_logits: bool = True
-    """Emit fp32 MoE router logits for DeepSeek-family models (incl. GLM-5.x) by setting ``out_dtype=float32`` on the gate: the bf16×bf16 gate GEMM writes its fp32 accumulator out unrounded instead of truncating logits to bf16 before expert scoring. Matches fp32-routed checkpoints (e.g. GLM-5.x, trained with Megatron ``--moe-router-dtype fp32``); pairs with ``trainer.model.moe_router_dtype = "float32"``. Implemented as a monkey-patch over vLLM's DeepseekV2MoE, activated by setting ``additional_config["fp32_router_logits"] = True`` on the vLLM config."""
+    """Emit fp32 MoE router logits: the bf16×bf16 gate GEMM writes its fp32 accumulator out unrounded instead of truncating logits to bf16 before expert scoring. Matches fp32-routed checkpoints (e.g. GLM-5.x, trained with Megatron ``--moe-router-dtype fp32``); pairs with ``trainer.model.moe_router_dtype = "float32"``. Implemented natively by vLLM, which reads ``moe_router_dtype`` off the HF config — this flag injects ``hf_overrides = {"moe_router_dtype": "float32"}`` (GLM-5.x gets fp32 routing regardless)."""
 
     # Launcher-only fields
 
@@ -476,8 +471,8 @@ class InferenceConfig(BaseConfig):
     slurm: SlurmConfig | None = None
     """SLURM configuration. When set, the run is submitted as a SLURM job instead of running locally."""
 
-    output_dir: Path = Path("outputs")
-    """Directory for SLURM logs and generated scripts."""
+    output_dir: Path = Field(default_factory=default_output_dir)
+    """Directory for SLURM logs and generated scripts. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     dry_run: bool = False
     """Only validate and dump resolved configs, then exit early."""
@@ -612,6 +607,18 @@ class InferenceConfig(BaseConfig):
         if not hasattr(namespace, "logprobs_mode"):
             namespace.logprobs_mode = "processed_logprobs"
 
+        # Always surface cached prompt tokens in `usage` — the router's
+        # cache-discount billing counters parse them off /inference/v1/generate.
+        if "enable_prompt_tokens_details" not in extra_fields:
+            namespace.enable_prompt_tokens_details = True
+
+        # vLLM's DeepseekV2-family (and transformers-backend MoE) gates read
+        # `moe_router_dtype` off the HF config to pick the router logits dtype.
+        if self.enable_fp32_router_logits:
+            hf_overrides = getattr(namespace, "hf_overrides", None) or {}
+            hf_overrides.setdefault("moe_router_dtype", "float32")
+            namespace.hf_overrides = hf_overrides
+
         kv_transfer_config = self.build_kv_transfer_config()
         if kv_transfer_config is not None:
             namespace.kv_transfer_config = kv_transfer_config
@@ -621,8 +628,6 @@ class InferenceConfig(BaseConfig):
         additional_config = getattr(namespace, "additional_config", None) or {}
         if self.enable_fp32_lm_head:
             additional_config["fp32_lm_head"] = True
-        if self.enable_fp32_router_logits:
-            additional_config["fp32_router_logits"] = True
         if additional_config:
             namespace.additional_config = additional_config
 

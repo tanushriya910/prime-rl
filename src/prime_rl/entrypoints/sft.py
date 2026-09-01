@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -13,21 +12,20 @@ from prime_rl.configs.evals import EvalsConfig, OnlineConfig
 from prime_rl.configs.orchestrator import EvalSourceConfig
 from prime_rl.configs.sft import SFTConfig
 from prime_rl.configs.shared import LogConfig
+from prime_rl.entrypoints.dashboard import ensure_dashboard, log_dashboard_url
 from prime_rl.utils.config import cli, dump_resolved_config, find_package_resource
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.pathing import (
     clean_future_steps,
-    create_attempt_log_dir,
     format_log_message,
-    get_all_ckpt_steps,
+    get_broadcast_dir,
     get_ckpt_dir,
-    get_config_dir,
-    get_log_dir,
-    get_step_path,
-    get_weights_dir,
-    latest_log_dir,
+    get_launcher_dir,
+    get_launcher_log_dir,
+    prepare_attempt_dirs,
     resolve_latest_ckpt_step,
     validate_run_dir,
+    write_launch_artifacts,
 )
 from prime_rl.utils.process import (
     DEFAULT_COMMON_ENV_VARS,
@@ -42,8 +40,6 @@ from prime_rl.utils.process import (
 
 SFT_CONFIG = "sft.json"
 SFT_SBATCH = "sft.sbatch"
-EVAL_SBATCH = "eval.sbatch"
-EVAL_TEMPLATE = "multi_node_sft_eval.sbatch.j2"
 
 INFERENCE_CONFIG = "inference.json"
 EVALS_CONFIG = "evals.json"
@@ -66,7 +62,7 @@ def eval_env_servers(config: SFTConfig) -> list[tuple[EvalSourceConfig, str]]:
 
 
 def get_ckpt_base(config: SFTConfig) -> Path:
-    """Where checkpoints and weights live: ``ckpt.output_dir`` when set, else the run dir."""
+    """Where checkpoints live: ``ckpt.output_dir`` when set, else the run dir."""
     return (config.ckpt.output_dir if config.ckpt else None) or config.run_dir
 
 
@@ -92,8 +88,9 @@ def build_evals_config(config: SFTConfig) -> EvalsConfig:
     return EvalsConfig(
         model=config.model.name,
         eval=eval_config,
+        weight_broadcast=config.weight_broadcast,
         online=OnlineConfig(
-            weights_dir=get_weights_dir(get_ckpt_base(config)),
+            broadcasts_dir=get_broadcast_dir(config.run_dir),
             max_steps=config.max_steps,
             resume_step=resolve_resume_step(config),
         ),
@@ -142,14 +139,20 @@ def write_eval_subconfigs(config: SFTConfig, config_dir: Path, strip_router: boo
             json.dump(env_server_dict, f, indent=2)
 
 
-def write_slurm_script(config: SFTConfig, config_path: Path, script_path: Path, prl_run_id: str | None = None) -> None:
+def write_slurm_script(
+    config: SFTConfig, config_path: Path, log_dir: Path, script_path: Path, prl_run_id: str | None = None
+) -> None:
     """Write the SLURM script to disk."""
     from jinja2 import Environment, FileSystemLoader
 
     assert config.slurm is not None
     assert config.slurm.template_path is not None
 
-    env = Environment(loader=FileSystemLoader(config.slurm.template_path.parent), keep_trailing_newline=True)
+    template_dirs = [config.slurm.template_path.parent]
+    bundled_templates = find_package_resource("templates")
+    if bundled_templates is not None:
+        template_dirs.append(bundled_templates)
+    env = Environment(loader=FileSystemLoader(template_dirs), keep_trailing_newline=True)
     template = env.get_template(config.slurm.template_path.name)
 
     trainer_env_vars = {
@@ -162,173 +165,130 @@ def write_slurm_script(config: SFTConfig, config_path: Path, script_path: Path, 
         script = template.render(
             **config.slurm.template_vars,
             config_path=config_path,
+            config_dir=config_path.parent,
+            log_dir=log_dir,
             output_dir=config.run_dir,
+            launcher_dir=get_launcher_dir(config.run_dir),
+            launcher_log_dir=get_launcher_log_dir(config.run_dir),
             gpus_per_node=config.deployment.gpus_per_node,
         )
     else:
+        online_eval = config.eval is not None
+        eval_vars = {}
+        if online_eval:
+            assert config.inference is not None
+            inference_env_vars = {
+                **DEFAULT_COMMON_ENV_VARS,
+                **DEFAULT_INFERENCE_ENV_VARS,
+                **config.env_vars,
+                **config.inference.env_vars,
+            }
+            eval_vars = {
+                "router": config.inference.router,
+                "router_port": config.inference.server.port,
+                "backend_port": config.inference.backend_port,
+                "data_parallel_rpc_port": config.inference.vllm.data_parallel_rpc_port,
+                "dp_per_node": config.deployment.gpus_per_node // config.inference.vllm.tensor_parallel_size,
+                "enable_expert_parallel": config.inference.vllm.enable_expert_parallel,
+                "inference_env_vars": inference_env_vars,
+                "evals_env_vars": {
+                    **DEFAULT_COMMON_ENV_VARS,
+                    "LOGURU_FORCE_COLORS": "1",
+                    **config.env_vars,
+                },
+                "eval_env_names": [source.resolved_name for source, _ in eval_env_servers(config)],
+            }
         script = template.render(
             **config.slurm.template_vars,
             config_path=config_path,
+            config_dir=config_path.parent,
+            log_dir=log_dir,
             output_dir=config.run_dir,
+            launcher_dir=get_launcher_dir(config.run_dir),
+            launcher_log_dir=get_launcher_log_dir(config.run_dir),
             trainer_env_vars=trainer_env_vars,
             num_nodes=config.deployment.num_train_nodes,
+            num_train_nodes=config.deployment.num_train_nodes,
+            num_infer_nodes=config.deployment.num_infer_nodes if online_eval else 0,
             gpus_per_node=config.deployment.gpus_per_node,
             ranks_filter=",".join(map(str, config.log.ranks_filter)),
             prl_run_id=prl_run_id,
             run_name=config.run.name,
+            online_eval=online_eval,
+            use_nccl_broadcast=(
+                config.eval is not None
+                and config.weight_broadcast is not None
+                and config.weight_broadcast.type == "nccl"
+            ),
+            **eval_vars,
         )
 
     script_path.parent.mkdir(parents=True, exist_ok=True)
-    script_path.write_text(script)
-
-
-def write_eval_slurm_script(config: SFTConfig, config_dir: Path, script_path: Path, prl_run_id: str | None) -> None:
-    """Write the SLURM script for the decoupled online-eval job (inference pool +
-    env servers + evals) to disk."""
-    from jinja2 import Environment, FileSystemLoader
-
-    assert config.slurm is not None
-    assert config.slurm.template_path is not None
-    assert config.deployment.type == "multi_node"
-    assert config.inference is not None
-
-    # The eval template is bundled next to the trainer templates; a custom
-    # slurm.template_path directory takes precedence so both can be overridden.
-    template_dirs = [config.slurm.template_path.parent]
-    bundled_templates = find_package_resource("templates")
-    if bundled_templates is not None:
-        template_dirs.append(bundled_templates)
-    env = Environment(loader=FileSystemLoader(template_dirs), keep_trailing_newline=True)
-    template = env.get_template(EVAL_TEMPLATE)
-
-    inference_env_vars = {
-        **DEFAULT_COMMON_ENV_VARS,
-        **DEFAULT_INFERENCE_ENV_VARS,
-        **config.env_vars,
-        **config.inference.env_vars,
-    }
-    evals_env_vars = {**DEFAULT_COMMON_ENV_VARS, "LOGURU_FORCE_COLORS": "1", **config.env_vars}
-
-    script = template.render(
-        **config.slurm.template_vars,
-        config_dir=config_dir,
-        output_dir=config.run_dir,
-        num_infer_nodes=config.deployment.num_infer_nodes,
-        gpus_per_node=config.deployment.gpus_per_node,
-        router=config.inference.router,
-        router_port=config.inference.server.port,
-        backend_port=config.inference.backend_port,
-        data_parallel_rpc_port=config.inference.vllm.data_parallel_rpc_port,
-        dp_per_node=config.deployment.gpus_per_node // config.inference.vllm.tensor_parallel_size,
-        enable_expert_parallel=config.inference.vllm.enable_expert_parallel,
-        inference_env_vars=inference_env_vars,
-        evals_env_vars=evals_env_vars,
-        eval_env_names=[source.resolved_name for source, _ in eval_env_servers(config)],
-        prl_run_id=prl_run_id,
-        run_name=config.run.name,
-    )
-
-    script_path.parent.mkdir(parents=True, exist_ok=True)
+    get_launcher_log_dir(config.run_dir).mkdir(parents=True, exist_ok=True)
     script_path.write_text(script)
 
 
 def sft_slurm(config: SFTConfig):
-    """Run SFT training via SLURM. With online evals on a multi-node deployment, the
-    trainer and the eval deployment (inference pool + evals) are two independent
-    SLURM jobs: the handoff is weight checkpoints on the shared filesystem, so the
-    trainer job releases its allocation when training finishes while the eval job
-    keeps draining evals and exits after the final checkpoint."""
+    """Run SFT training and its online-eval deployment in one SLURM allocation."""
     assert config.slurm is not None
 
     logger = setup_logger(config.log.level or "info", json_logging=config.log.json_logging)
 
-    decoupled_eval = config.deployment.type == "multi_node" and config.eval is not None
+    online_eval = config.deployment.type == "multi_node" and config.eval is not None
 
-    config_dir = get_config_dir(config.run_dir)
+    config_dir, log_dir = prepare_attempt_dirs(config.run_dir)
+    write_launch_artifacts(config_dir, "sft")
     config_path = config_dir / SFT_CONFIG
     exclude = (
         {"deployment", "slurm", "dry_run", "clean"}
         if config.deployment.type == "multi_node"
         else {"slurm", "dry_run", "clean"}
     )
-    if decoupled_eval:
-        # The trainer job only needs [eval] for the weight-checkpoint cadence; the
-        # inference pool lives in the eval job.
+    if online_eval:
+        # The trainer job only needs [eval] for the weight-broadcast cadence; the
+        # inference pool runs on its dedicated nodes in the same allocation.
         exclude = exclude | {"inference"}
     write_config(config, config_path, exclude=exclude)
     logger.info(f"Wrote config to {config_path}")
 
-    # Trainer and evals processes log to a single shared W&B run across both jobs,
-    # keyed by the launcher's run id.
+    # Trainer and evals processes log to a single shared W&B run.
     prl_run_id: str | None = None
-    if decoupled_eval and config.monitors.wandb is not None:
+    if online_eval and config.monitors.wandb is not None:
         prl_run_id = os.environ["PRL_RUN_ID"]
 
-    script_path = config.run_dir / SFT_SBATCH
-    write_slurm_script(config, config_path, script_path, prl_run_id)
-    logger.info(f"Wrote SLURM script to {script_path}")
-
-    # The trainer job is submitted first and the eval job depends on it having started:
-    # the trainer creates the shared W&B run, and the evals process's joiner init only
-    # retries for a bounded window — starting the evals process while the trainer job pends
-    # would crash it at wandb init.
-    script_paths = [script_path]
-    if decoupled_eval:
+    launcher_dir = get_launcher_dir(config.run_dir)
+    if online_eval:
         write_eval_subconfigs(config, config_dir, strip_router=True)
         logger.info(f"Wrote eval subconfigs to {config_dir}")
-        eval_script_path = config.run_dir / EVAL_SBATCH
-        write_eval_slurm_script(config, config_dir, eval_script_path, prl_run_id)
-        logger.info(f"Wrote eval SLURM script to {eval_script_path}")
-        script_paths = [script_path, eval_script_path]
+    script_path = launcher_dir / SFT_SBATCH
+    write_slurm_script(config, config_path, log_dir, script_path, prl_run_id)
+    logger.info(f"Wrote SLURM script to {script_path}")
 
     num_nodes = config.deployment.num_train_nodes if config.deployment.type == "multi_node" else 1
     log_message = format_log_message(
-        log_dir=latest_log_dir(config.run_dir),
+        log_dir=log_dir,
         trainer=True,
         num_train_nodes=num_nodes,
+        evals=online_eval,
+        inference=online_eval,
+        eval_env_names=[source.resolved_name for source, _ in eval_env_servers(config)] if online_eval else None,
+        num_infer_nodes=config.deployment.num_infer_nodes if online_eval else 0,
     )
-    if decoupled_eval:
-        # The eval job logs at stable (non-attempt) paths under the run dir.
-        log_message += "\n" + format_log_message(
-            log_dir=get_log_dir(config.run_dir),
-            evals=True,
-            inference=True,
-            eval_env_names=[source.resolved_name for source, _ in eval_env_servers(config)],
-            num_infer_nodes=config.deployment.num_infer_nodes,
-        ).removeprefix("Logs:\n")
 
     if config.dry_run:
-        submit = "\n".join(f"  sbatch {path}" for path in script_paths)
-        note = (
-            "\n\nSubmit the trainer job first — the evals process joins the W&B run the trainer creates."
-            if decoupled_eval
-            else ""
-        )
-        logger.success(f"Dry run complete. To submit manually:\n\n{submit}{note}\n\n{log_message}")
+        logger.success(f"Dry run complete. To submit manually:\n\n  sbatch {script_path}\n\n{log_message}")
         return
 
-    submitted_job_ids: list[str] = []
-    for path in script_paths:
-        # --parsable prints ``<job_id>[;<cluster>]`` — the human-readable format varies
-        # (e.g. multi-cluster sbatch appends "on cluster <name>").
-        cmd = ["sbatch", "--parsable"]
-        if submitted_job_ids:
-            # Hold the eval job until the trainer job has started (not finished).
-            cmd.append(f"--dependency=after:{submitted_job_ids[-1]}")
-        cmd.append(str(path))
-        logger.info(f"Submitting: {' '.join(cmd)}")
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            logger.error(f"sbatch failed: {result.stderr.strip()}")
-            for job_id in submitted_job_ids:
-                logger.warning(f"Cancelling already-submitted job {job_id}")
-                subprocess.run(["scancel", job_id], capture_output=True, text=True)
-            sys.exit(1)
-        job_id = result.stdout.strip().split(";")[0]
-        submitted_job_ids.append(job_id)
-        logger.success(f"Submitted batch job {job_id}")
+    dashboard_url = ensure_dashboard(config.output_dir, logger) if config.dashboard else None
 
-    logger.success(log_message)
+    logger.info(f"Submitting: sbatch {script_path}")
+    result = subprocess.run(["sbatch", str(script_path)], capture_output=True, text=True)
+    if result.returncode != 0:
+        logger.error(f"sbatch failed: {result.stderr.strip()}")
+        sys.exit(1)
+
+    logger.success(f"{result.stdout.strip()}\n\n{log_message}")
+    log_dashboard_url(logger, dashboard_url)
 
 
 def sft_local(config: SFTConfig):
@@ -337,7 +297,8 @@ def sft_local(config: SFTConfig):
 
     logger = setup_logger(config.log.level or "info", json_logging=config.log.json_logging)
 
-    config_dir = get_config_dir(config.run_dir)
+    config_dir, log_dir = prepare_attempt_dirs(config.run_dir)
+    write_launch_artifacts(config_dir, "sft")
     config_path = config_dir / SFT_CONFIG
     write_config(config, config_path)
     logger.info(f"Wrote config to {config_path}")
@@ -350,7 +311,7 @@ def sft_local(config: SFTConfig):
         logger.success("Dry run complete. To start an SFT run locally, remove --dry-run from your command.")
         return
 
-    log_dir = create_attempt_log_dir(config.run_dir)
+    dashboard_url = ensure_dashboard(config.output_dir, logger) if config.dashboard else None
 
     # Derive launcher-local GPU IDs (inference first, then the trainer) only when the
     # launcher must partition GPUs between processes; plain SFT leaves them to torchrun.
@@ -431,7 +392,7 @@ def sft_local(config: SFTConfig):
         # deterministic address, polling until the server is up.
         for source, address in eval_env_servers(config):
             name = source.resolved_name
-            logger.info(f"Starting eval env server {name} at {address}")
+            logger.info(f"Starting {name} server")
             start_process(
                 f"env/eval/{name}",
                 ["env-server", "@", (config_dir / ENVS_DIR / "eval" / f"{name}.json").as_posix()],
@@ -440,7 +401,7 @@ def sft_local(config: SFTConfig):
             )
 
         if config.eval is not None:
-            logger.info("Starting evals process")
+            logger.info("Starting evals")
             start_process(
                 "evals",
                 ["evals", "@", (config_dir / EVALS_CONFIG).as_posix()],
@@ -449,6 +410,9 @@ def sft_local(config: SFTConfig):
                     **DEFAULT_COMMON_ENV_VARS,
                     "LOGURU_FORCE_COLORS": "1",
                     **config.env_vars,
+                    "PRL_ATTEMPT_CONFIG_DIR": str(config_dir),
+                    "PRL_ATTEMPT_LOG_DIR": str(log_dir),
+                    "PRL_LOG_DIR": str(log_dir),
                     **wandb_shared_env,
                     "WANDB_SHARED_LABEL": "evals",
                 },
@@ -488,12 +452,8 @@ def sft_local(config: SFTConfig):
             trainer_env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, trainer_gpu_ids))
         trainer_process = start_process("trainer", trainer_cmd, env=trainer_env, log_path=log_dir / "trainer.log")
 
-        logger.success("Startup complete. Showing trainer logs...")
-        tail_process = Popen(
-            f"tail -F '{log_dir / 'trainer.log'}' | sed -u 's/^\\[[a-zA-Z]*[0-9]*\\]://'",
-            shell=True,
-        )
-        processes.append(tail_process)
+        logger.success("Launcher complete")
+        log_dashboard_url(logger, dashboard_url)
 
         # Wait for the trainer (and the evals process, which drains its final evals after
         # the trainer's last checkpoint) while surfacing any process failure.
@@ -535,29 +495,28 @@ def sft_local(config: SFTConfig):
 
 
 def clean_stale_eval_artifacts(config: SFTConfig) -> None:
-    """Remove eval artifacts a previous run left behind: weight checkpoints and rollout
+    """Remove eval artifacts a previous run left behind: weight broadcasts and rollout
     trace dirs — everything on a fresh start, steps past the resume step on resume.
-    Without this the evals process would replay stale checkpoints (and then skip the
+    Without this the evals process would replay stale broadcasts (and then skip the
     re-trained ones at the same steps), and the append-only trace files would mix two
     policies' rollouts under one step."""
     logger = setup_logger(config.log.level or "info")
     if os.environ.get("NEVER_CLEAN"):
-        logger.warning("NEVER_CLEAN is set - keeping stale weight checkpoints; the evals process may replay them")
+        logger.warning("NEVER_CLEAN is set - keeping stale weight broadcasts; the evals process may replay them")
         return
     resume_step = resolve_resume_step(config)
-    weights_dir = get_weights_dir(get_ckpt_base(config))
-    stale_steps = [step for step in get_all_ckpt_steps(weights_dir) if resume_step is None or step > resume_step]
-    if stale_steps:
-        logger.info(
-            f"Deleting {len(stale_steps)} stale weight checkpoint(s) in {weights_dir} "
-            f"({','.join(map(str, stale_steps))})"
-        )
-        for step in stale_steps:
-            shutil.rmtree(get_step_path(weights_dir, step), ignore_errors=True)
     clean_future_steps(config.run_dir, resume_step if resume_step is not None else -1)
 
 
 def sft(config: SFTConfig):
+    # Launcher-only check: the trainer re-parses a sub-config with [inference] and
+    # [deployment] stripped, so the model validator cannot enforce this.
+    if config.weight_broadcast is not None and config.weight_broadcast.type == "nccl" and config.inference is None:
+        raise ValueError(
+            "NCCL weight broadcast requires launcher-managed inference. "
+            "Add an [inference] block or set weight_broadcast.type = 'filesystem'."
+        )
+
     # The run identity is runtime-only, never sub-config: $PRL_RUN_ID / $PRL_RUN_NAME are
     # the vehicle for runtime info between processes, and every spawned process inherits
     # them. Components launched standalone have no run identity.

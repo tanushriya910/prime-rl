@@ -5,6 +5,7 @@ import atexit
 import io
 import json
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any, Coroutine
 
@@ -87,10 +88,13 @@ class PrimeMonitor(Monitor):
             )
         await self.run.create(name=self.config.name, **run_fields)
 
-    async def log_metrics(self, metrics: dict[str, Any], step: int) -> None:
+    async def log_metrics(self, metrics: dict[str, Any], step: int | None) -> None:
         metrics, dropped = sanitize(metrics)
         if dropped:
             self.logger.warning(f"Dropping {len(dropped)} non-finite metric value(s): {', '.join(dropped[:5])}")
+        # every monitor stamps its own wall time; without it, step=None rows
+        # (e.g. inference metrics) reach the platform with no time anchor
+        metrics["_timestamp"] = time.time()
         self.run.submit("metrics upload", self.run.log_metrics(metrics))
 
     async def log_episodes(self, episodes: list[vf.Episode], step: int, kind: Kind, subset: Subset) -> None:
@@ -277,7 +281,7 @@ def episodes_to_parquet_bytes(episodes: list[vf.Episode], run_id: str | None, st
     env_names: dict[str, str] = {}
     for episode in episodes:
         summary_trace = next((trace for trace in episode.traces if trace.agent.trainable), episode.traces[0])
-        advantages[episode.id] = summary_trace.scalar_advantage()
+        advantages[episode.id] = summary_trace.info.get("advantage")
         env_names[episode.id] = episode.env.id
 
     now = datetime.now(timezone.utc)

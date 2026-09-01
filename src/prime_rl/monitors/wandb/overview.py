@@ -1,5 +1,9 @@
 """Curated "overview" W&B saved view.
 
+The dashboard mirrors these sections in `prime_rl/dashboard/static/app.js`
+(buildSections + the *_METRICS/INFERENCE_PANELS constants) — keep the two in
+sync when editing panels here.
+
 prime-rl logs many metrics; the default workspace auto-generates a panel per key, which buries the
 few that matter. These build a named saved view grouping the important metrics into sections, so a
 new project gets a usable overview without hand-picking panels. Panels are untitled — each shows
@@ -138,6 +142,7 @@ def eval_section(name: str, env_pattern: str) -> ws.Section:
     return section(
         name,
         regexes=[f"eval/{env_pattern}/all/[^/]+/avg@.*", f"eval/{env_pattern}/effective/[^/]+/avg@.*"]
+        + [f"eval/{env_pattern}/all/cancelled/mean"]
         + [f"eval/{env_pattern}/{m}" for m in COMMON_METRICS]
         + [f"eval/{env_pattern}/{r}" for r in COMMON_REGEXES],
     )

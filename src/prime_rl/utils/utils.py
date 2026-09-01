@@ -25,7 +25,6 @@ from prime_rl.utils.pathing import (
     get_log_dir,
     get_rollout_dir,
     get_step_path,
-    get_weights_dir,
     resolve_latest_ckpt_step,
     sync_wait_for_path,
     wait_for_path,
@@ -162,17 +161,6 @@ def get_free_port() -> int:
         s.listen(1)
         port = s.getsockname()[1]
     return port
-
-
-def get_latest_ckpt_step(weights_dir: Path) -> int | None:
-    step_dirs = list(weights_dir.glob("step_*"))
-    if len(step_dirs) == 0:
-        return None
-    steps = sorted([int(step_dir.name.split("_")[-1]) for step_dir in step_dirs])
-    for latest_step in steps[::-1]:
-        if Path(weights_dir / f"step_{latest_step}" / "STABLE").exists():
-            return latest_step
-    return None
 
 
 @contextmanager

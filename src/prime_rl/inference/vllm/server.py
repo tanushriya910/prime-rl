@@ -20,17 +20,13 @@ from prime_rl.utils.logger import get_logger
 logger = get_logger()
 from prime_rl.inference.patches import (
     monkey_patch_dp_coordinator_startup_timeout,
-    monkey_patch_harmony_stop_token_propagation,
     monkey_patch_nano_v3_reasoning_parser,
     monkey_patch_strip_routed_experts_from_chat,
     monkey_patch_tokenize_params_validation,
 )
 
-# NOTE: Fix harmony stop token propagation for GPT-OSS models
-# Upstream issue still open: https://github.com/vllm-project/vllm/issues/22519
-monkey_patch_harmony_stop_token_propagation()
 # NOTE: Monkeypatch TokenizeParams to fix overly conservative validation
-# Still needed in vLLM 0.20 — upstream rejects prompt_len > max_model_len - max_tokens
+# Still needed in vLLM 0.28 — upstream rejects prompt_len > max_model_len - max_tokens
 monkey_patch_tokenize_params_validation()
 # NOTE: Register Nano V3 reasoning parser so configs can use
 # `reasoning_parser = "nano_v3"` without a vLLM plugin file.
@@ -87,8 +83,10 @@ async def update_weights(request: Request):
     # version_uid is set only for the mx_refit transport, whose worker takes the
     # extra positional arg; the other workers' update_weights_from_path takes only
     # weight_dir, so pass the second arg only when it is present.
-    args = (data.get("weight_dir"), data["version_uid"]) if data.get("version_uid") is not None else (
-        data.get("weight_dir"),
+    args = (
+        (data.get("weight_dir"), data["version_uid"])
+        if data.get("version_uid") is not None
+        else (data.get("weight_dir"),)
     )
     await engine_client(request).collective_rpc("update_weights_from_path", args=args)
     return {"status": "ok"}
@@ -99,10 +97,14 @@ async def load_lora_adapter(lora_request: LoadLoRAAdapterRequest, raw_request: R
     """Wrapper around vLLM's /v1/load_lora_adapter.
 
     prime-rl reloads a fixed-name adapter with fresh weights every step (the path
-    changes per policy version; the name is constant, see orchestrator.lora_name).
-    vLLM's native loader rejects a same-name reload unless ``load_inplace=True``,
-    so we force it here — that makes the worker re-read the new weights during
-    ``add_lora``, reusing the existing ``lora_int_id``.
+    changes per policy version; the name is constant — the base model name, which
+    the adapter shadows: ``_maybe_get_adapters`` resolves ``lora_requests`` before
+    the base-model match, so requests keep addressing one stable name. If a future
+    vLLM rejects registering an adapter under a served model name, fall back to a
+    distinct constant adapter name set once at startup.) vLLM's native loader
+    rejects a same-name reload unless ``load_inplace=True``, so we force it here —
+    that makes the worker re-read the new weights during ``add_lora``, reusing the
+    existing ``lora_int_id``.
 
     We then reset the stored request's flag back to ``False``. ``load_inplace`` is
     a sticky field on the ``LoRARequest`` that ``_maybe_get_adapters`` hands to

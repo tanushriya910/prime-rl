@@ -17,10 +17,11 @@ from prime_rl.trainer.models.layers.attn import substitute_ring_attn
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import torch
 from torch.profiler import profile, ProfilerActivity, record_function
-from prime_rl.trainer.ckpt import Progress, setup_ckpt_managers
+from prime_rl.trainer.ckpt import Progress, setup_ckpt_manager
 from prime_rl.utils.pathing import resolve_latest_ckpt_step
 from prime_rl.configs.sft import SFTConfig
 from prime_rl.configs.trainer import CheckpointConfig
+from prime_rl.transports.weights import prune_broadcasts_beyond, setup_weight_sender
 from prime_rl.utils.cp import setup_cp_params, shard_for_cp
 from prime_rl.trainer.lora import get_lora_state
 from prime_rl.trainer.models.layers.lora import set_lora_num_tokens
@@ -39,7 +40,13 @@ from prime_rl.trainer.model import (
 )
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
 from prime_rl.trainer.perf import get_perf_counter
-from prime_rl.trainer.sft.data import get_dataset_state, load_sft_dataset, setup_dataloader, setup_dataset
+from prime_rl.trainer.sft.data import (
+    get_dataset_progress,
+    get_dataset_state,
+    load_sft_dataset,
+    setup_dataloader,
+    setup_dataset,
+)
 from prime_rl.trainer.utils import (
     GarbageCollection,
     MemoryProfiler,
@@ -70,12 +77,12 @@ def train(config: SFTConfig):
         config.log.level,
         json_logging=config.log.json_logging,
     )
-    logger.info(f"Starting SFT trainer in {world}")
+    logger.info(f"Starting SFT trainer in {world} (output_dir={config.run_dir})")
 
     # Setup the monitors
-    logger.info(f"Initializing monitors ({config.monitors})")
     asyncio.run(
         monitors.setup(
+            producer="trainer",
             wandb=config.monitors.wandb,
             file=config.monitors.file,
             output_dir=config.run_dir,
@@ -137,10 +144,8 @@ def train(config: SFTConfig):
         from prime_rl.utils.cp import setup_model_cp, setup_sparse_mla_cp
 
     # Set up checkpoint manager
-    logger.info(f"Initializing checkpoint managers ({config.ckpt})")
-    ckpt_manager, weight_ckpt_manager = setup_ckpt_managers(
-        config.run_dir, config.ckpt, config.model.lora, resume=config.resume
-    )
+    logger.info(f"Initializing checkpoint manager ({config.ckpt})")
+    ckpt_manager = setup_ckpt_manager(config.run_dir, config.ckpt, resume=config.resume)
 
     checkpoint_step = None
     if config.resume is not None:
@@ -184,7 +189,7 @@ def train(config: SFTConfig):
         renderer = create_renderer(tokenizer, config.renderer)
         if processor is not None and hasattr(renderer, "_processor"):
             renderer._processor = processor
-        logger.info(f"Initialized {type(renderer).__name__} for {config.tokenizer.name}")
+        logger.debug(f"Initialized {type(renderer).__name__} for {config.tokenizer.name}")
 
     # Set up the optimizer
     logger.info(f"Initializing optimizer ({config.optim})")
@@ -208,7 +213,7 @@ def train(config: SFTConfig):
         if config.max_steps is not None and (config.ckpt and config.ckpt.skip_scheduler and checkpoint_step is not None)
         else config.max_steps
     )
-    logger.info(f"Setting up {config.scheduler.type} scheduler with {scheduler_steps} steps ({config.scheduler})")
+    logger.info(f"Initializing scheduler with {scheduler_steps} steps ({config.scheduler})")
     scheduler = setup_scheduler(optimizer, config.scheduler, scheduler_steps, config.optim.lr)
 
     # Set up the dataset and dataloader
@@ -216,7 +221,6 @@ def train(config: SFTConfig):
     multimodal = config.model.vlm is not None
     dataset = setup_dataset(tokenizer, config.data, config.model.cp, renderer=renderer, multimodal=multimodal)
     dataloader = setup_dataloader(dataset, config.data)
-    dataiter = iter(dataloader)
 
     val_raw_dataset = None
     if config.val is not None:
@@ -238,16 +242,24 @@ def train(config: SFTConfig):
             dataloader=dataloader if not skip.skip_dataloader else None,
             path=resume_dir / "trainer" if resume_dir is not None else None,
         )
-        logger.info(f"Resuming training from checkpoint step {checkpoint_step}")
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         if not skip.skip_progress:
             progress.step += 1
         # This redundant setup is necessary because loading the optimizer's state has side effects on the scheduler state dict
         if skip.skip_scheduler:
             scheduler = setup_scheduler(optimizer, config.scheduler, scheduler_steps, config.optim.lr)
-    logger.info(
-        f"Starting from step {progress.step} (total_tokens={progress.total_tokens}, total_samples={progress.total_samples}, dataset_state={get_dataset_state(dataloader)})"
-    )
+        logger.info(
+            f"Resuming from step {checkpoint_step} (total_tokens={progress.total_tokens}, "
+            f"total_samples={progress.total_samples}, dataset_state={get_dataset_state(dataloader)})"
+        )
+    else:
+        logger.info("Starting from scratch")
+
+    # Create the iterator only after a potential resume: iter() forks workers with a
+    # copy of the dataset's *current* state, so a later load_state_dict never reaches
+    # an already-running worker (the run silently restarts the data from the beginning
+    # and re-saves the stale position).
+    dataiter = iter(dataloader)
 
     cp_enabled = parallel_dims.cp_enabled
     cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
@@ -396,13 +408,32 @@ def train(config: SFTConfig):
 
     gc_handler = GarbageCollection(config.gc.interval) if config.gc else None
 
-    # Online evals reload the trainer's HF weight checkpoints from disk, so a weight
-    # checkpoint must land at every step an eval env is due (deterministic from the
-    # config — all ranks agree on the collective save).
+    # A broadcast must land at every step an online eval env is due. The schedule is
+    # deterministic, so all ranks agree when to enter the transport collective.
     online_eval_intervals = sorted({source.interval for source in config.eval.source}) if config.eval else []
 
     def is_online_eval_step(step: int) -> bool:
         return any(step % interval == 0 for interval in online_eval_intervals)
+
+    weight_sender = None
+    if online_eval_intervals:
+        assert config.weight_broadcast is not None
+        logger.info(f"Initializing weight broadcast ({config.weight_broadcast})")
+        weight_sender = setup_weight_sender(
+            config.run_dir,
+            config.weight_broadcast,
+            parallel_dims,
+            config.model.lora,
+            model_name=config.model.name,
+        )
+        # Startup broadcast of the incoming policy: fails fast on a broken
+        # transport and lets the evals process re-trigger at the resume step
+        # (older broadcasts may have been cleaned).
+        startup_version = checkpoint_step or 0
+        if world.is_master:
+            prune_broadcasts_beyond(config.run_dir, startup_version)
+        logger.info(f"Broadcasting startup policy weights (v{startup_version}) for online evals")
+        weight_sender.broadcast(model, startup_version)
 
     logger.info(f"Starting training loop (max_steps={config.max_steps or 'infinite'})")
     max_memory = torch.cuda.mem_get_info()[1] / 1024**3  # GiB
@@ -534,30 +565,24 @@ def train(config: SFTConfig):
         scheduler.step()
 
         # Checkpoint the step we just finished. The last step's checkpoint is written once after
-        # the loop, so skip it here to avoid a double-save. Weight checkpoints additionally land
-        # at online-eval steps — they are how the inference server picks up the new policy.
+        # the loop, so skip it here to avoid a double-save. Weight broadcasts land at
+        # online-eval steps — they are how the inference server picks up the new policy.
         save_ckpt_time = 0
         is_ckpt_step = bool(config.ckpt and config.ckpt.interval) and progress.step % config.ckpt.interval == 0
         if ckpt_manager is not None and is_ckpt_step and not is_last_step:
-            if not config.ckpt.weights_only:
-                # Save full checkpoint
-                logger.info(f"Saving checkpoint at step {progress.step}")
-                save_ckpt_start_time = time.perf_counter()
-                ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress, dataloader=dataloader)
-                save_ckpt_time += time.perf_counter() - save_ckpt_start_time
+            logger.info(f"Saving checkpoint at step {progress.step}")
+            save_ckpt_start_time = time.perf_counter()
+            ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress, dataloader=dataloader)
+            save_ckpt_time += time.perf_counter() - save_ckpt_start_time
 
             ckpt_manager.maybe_clean()
 
-        if (
-            weight_ckpt_manager is not None
-            and not is_last_step
-            and (is_ckpt_step or is_online_eval_step(progress.step))
-        ):
-            logger.info(f"Saving weight checkpoint at step {progress.step}")
-            save_ckpt_start_time = time.perf_counter()
-            weight_ckpt_manager.save(progress.step, model, tokenizer, processor)
-            save_ckpt_time += time.perf_counter() - save_ckpt_start_time
-            weight_ckpt_manager.maybe_clean()
+        broadcast_weights_time = 0
+        if weight_sender is not None and not is_last_step and is_online_eval_step(progress.step):
+            logger.info(f"Broadcasting weights at step {progress.step}")
+            broadcast_start_time = time.perf_counter()
+            weight_sender.broadcast(model, step=progress.step)
+            broadcast_weights_time = time.perf_counter() - broadcast_start_time
 
         # Optionally, dump memory snapshot
         if memory_profiler is not None:
@@ -572,7 +597,8 @@ def train(config: SFTConfig):
         num_local_tokens = config.data.seq_len * (config.data.batch_size // dp_size)
         num_tokens = dp_size * num_local_tokens
         progress.total_tokens += num_tokens
-        progress.total_samples = dataset.step
+        dataset_progress = get_dataset_progress(dataloader)
+        progress.total_samples = dataset_progress["step"]
         perf_counter = get_perf_counter(model, config.data.seq_len)
         perf_counter.count_tokens(num_tokens)
         throughput = perf_counter.get_tokens_per_second() or 0
@@ -594,24 +620,26 @@ def train(config: SFTConfig):
         logger.success(step_message)
 
         # Log progress metrics
-        total_samples = sum(dataset.num_samples.values())
-        total_tokens = sum(dataset.num_tokens.values())
+        samples_by_source = dataset_progress["num_samples"]
+        tokens_by_source = dataset_progress["num_tokens"]
+        total_samples = sum(samples_by_source.values())
+        total_tokens = sum(tokens_by_source.values())
         progress_metrics = {
-            "progress/epoch": dataset.epoch,
+            "progress/epoch": dataset_progress["epoch"],
             "progress/num_samples": progress.total_samples,
             "progress/num_tokens": progress.total_tokens,
             "step": progress.step,
         }
         # At least two subsets/splits
-        if len(dataset.num_samples) > 1:
+        if len(samples_by_source) > 1:
             progress_metrics.update(
                 **{
                     f"progress/{subset_or_split}/ratio_samples": num_samples / total_samples
-                    for subset_or_split, num_samples in dataset.num_samples.items()
+                    for subset_or_split, num_samples in samples_by_source.items()
                 },
                 **{
                     f"progress/{subset_or_split}/ratio_tokens": num_tokens / total_tokens
-                    for subset_or_split, num_tokens in dataset.num_tokens.items()
+                    for subset_or_split, num_tokens in tokens_by_source.items()
                 },
             )
         asyncio.run(monitors.log(progress_metrics, step=progress.step))
@@ -648,6 +676,7 @@ def train(config: SFTConfig):
         time_metrics = {
             "time/step": step_time,
             "time/save_ckpt": save_ckpt_time,
+            "time/broadcast_weights": broadcast_weights_time,
             "time/forward_backward": forward_backward_time,
             "step": progress.step,
         }
@@ -682,22 +711,20 @@ def train(config: SFTConfig):
 
     # Write final checkpoint
     if config.ckpt is not None:
-        if not config.ckpt.weights_only:
-            logger.info("Writing final checkpoint")
-            ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress, dataloader=dataloader)
+        logger.info(f"Saving final checkpoint at step {progress.step}")
+        ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress, dataloader=dataloader)
         ckpt_manager.maybe_clean()
 
-    # Write final weight checkpoint
-    if weight_ckpt_manager is not None:
-        logger.info("Writing final weight checkpoint")
-        weight_ckpt_manager.save(progress.step, model, tokenizer, processor)
-        weight_ckpt_manager.maybe_clean()
+    # Broadcast the final weights so the evals process can run its forced final epoch
+    if weight_sender is not None:
+        logger.info("Broadcasting final weights")
+        weight_sender.broadcast(model, step=progress.step)
 
     if gradient_manager is not None:
         gradient_manager.close()
 
     logger.info(f"Peak memory: {max_peak_memory:.1f} GiB")
-    logger.success("SFT trainer finished!")
+    logger.success("SFT trainer finished")
 
 
 def main():

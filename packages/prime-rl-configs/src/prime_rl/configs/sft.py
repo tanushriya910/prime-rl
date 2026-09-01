@@ -23,13 +23,17 @@ from prime_rl.configs.trainer import (
     AdamWConfig,
     CheckpointConfig,
     ConstantSchedulerConfig,
+    FileSystemWeightBroadcastConfig,
     GCConfig,
     ModelConfig,
+    NCCLWeightBroadcastConfig,
     OptimizerConfig,
     SchedulerConfig,
     TokenizerConfig,
+    WeightBroadcastConfig,
+    validate_scheduler,
 )
-from prime_rl.utils.config import BaseConfig, find_package_resource
+from prime_rl.utils.config import BaseConfig, default_output_dir, find_package_resource
 
 
 class BaseDataConfig(BaseConfig):
@@ -42,8 +46,8 @@ class BaseDataConfig(BaseConfig):
     micro_batch_size: int = Field(1, ge=1)
     """Per-step micro batch size. ``batch_size`` must be divisible by this."""
 
-    num_workers: int = Field(1, ge=0)
-    """Number of dataloader worker processes. With ``>= 1``, batches are prepared and pinned in the background so tokenization/packing overlaps with training. ``0`` loads inline on the main process."""
+    num_workers: int = Field(1, ge=1)
+    """Number of dataloader worker processes. Batches are prepared and pinned in the background so tokenization/packing overlaps with training."""
 
     @model_validator(mode="after")
     def validate_batch_size(self):
@@ -171,10 +175,8 @@ class MultiNodeDeploymentConfig(BaseDeploymentConfig):
     """Training nodes."""
 
     num_infer_nodes: int = Field(0, ge=0, validation_alias=AliasChoices("num_infer_nodes", "num_eval_nodes"))
-    """Inference nodes for online evals (alias: ``num_eval_nodes``). Submitted as a separate SLURM job, decoupled
-    from the trainer job: the handoff is weight checkpoints on the shared filesystem,
-    so the eval job can outlive the trainer job (evals drain after training ends) and
-    exits after evaluating the final checkpoint."""
+    """Inference nodes for online evals (alias: ``num_eval_nodes``). These nodes share
+    one SLURM allocation with the trainer nodes."""
 
     nodes_per_fsdp_group: int | None = None
     """Nodes per FSDP island. Auto-sets ``model.dp_replicate = num_train_nodes / nodes_per_fsdp_group``."""
@@ -203,12 +205,15 @@ class SFTConfig(BaseConfig):
 
     eval: EvalsEvalConfig | None = None
     """Online evaluation configuration: rollout-based evals against a live inference
-    server that reloads the trainer's HF weight checkpoints from disk. If None, no
-    online evals run."""
+    server that receives the trainer's weight broadcasts. If None, no online evals run."""
 
     inference: InferenceConfig | None = None
     """Inference server for online evals. If None (with ``eval`` set), the launcher
     does not start a server and evals connect to ``eval.client.base_url``."""
+
+    weight_broadcast: WeightBroadcastConfig | None = None
+    """Trainer-to-inference weight transport for online evals. Defaults to NCCL.
+    LoRA and external inference use filesystem broadcast."""
 
     optim: OptimizerConfig = AdamWConfig()
 
@@ -227,8 +232,8 @@ class SFTConfig(BaseConfig):
     run: RunConfig = Field(default_factory=RunConfig)
     """Run metadata. ``run.name`` names the run directory under ``output_dir``."""
 
-    output_dir: Path = Path("outputs")
-    """Directory that groups related runs. Each run writes its artifacts (checkpoints, logs, ...) to ``output_dir / run.name``. Should be a persistent directory with enough disk space."""
+    output_dir: Path = Field(default_factory=default_output_dir)
+    """Directory that groups related runs. Each run writes its artifacts (checkpoints, logs, ...) to ``output_dir / run.name``. Should be a persistent directory with enough disk space. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     clean: bool = False
     """Delete the run directory (``output_dir / run.name``) before starting training. Required to overwrite a run directory that contains artifacts from a previous run when not resuming."""
@@ -279,6 +284,10 @@ class SFTConfig(BaseConfig):
     slurm: SlurmConfig | None = None
     """SLURM configuration. When set, the run is submitted as a SLURM job instead of running locally."""
 
+    dashboard: bool = True
+    """Make sure a local dashboard daemon serves this run's output dir (started on
+    demand in interactive sessions; an already-running daemon's URL is logged)."""
+
     dry_run: bool = False
     """Only validate and dump resolved configs, then exit early."""
 
@@ -315,7 +324,7 @@ class SFTConfig(BaseConfig):
 
     @model_validator(mode="after")
     def deepep_disables_grad_clipping(self):
-        if self.model.ep_comm_backend == "deepep" and self.optim.max_norm is not None:
+        if self.model.ep != 1 and self.model.moe.dispatch.type == "deepep" and self.optim.max_norm is not None:
             warnings.warn(
                 "Gradient clipping is not compatible with DeepEP. "
                 "Automatically setting optim.max_norm to None (disabled).",
@@ -349,43 +358,53 @@ class SFTConfig(BaseConfig):
 
     @model_validator(mode="after")
     def auto_setup_online_eval(self):
-        """Wire online evals: require weight checkpoints (the disk handoff to
-        inference) and connect the eval client to the launcher-managed server."""
+        """Wire online evals and the trainer-to-inference weight transport."""
         if self.eval is None:
             if self.inference is not None:
                 raise ValueError("[inference] is only used for online evals — add an [eval] block or remove it.")
             return self
 
-        # The trainer's HF weight checkpoints are how inference picks up new policies.
-        if self.ckpt is None:
-            self.ckpt = CheckpointConfig()
-        if self.ckpt.weights is None or self.ckpt.skip_gather_master_weights:
-            raise ValueError(
-                "Online evals require HF weight checkpoints. Enable ckpt.weights and "
-                "disable ckpt.skip_gather_master_weights."
-            )
+        # LoRA runs broadcast the raw adapter, which evals reload via /load_lora_adapter
+        if self.model.lora is not None:
+            if self.inference is not None:
+                self.inference.vllm.enable_lora = True
+                self.inference.vllm.max_lora_rank = self.model.lora.rank
+            else:
+                warnings.warn(
+                    "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
+                    "make sure to set --enable_lora and --max-lora-rank.",
+                    stacklevel=2,
+                )
 
-        if self.ckpt.keep_last is not None or self.ckpt.keep_interval is not None:
-            warnings.warn(
-                "ckpt.keep_last / ckpt.keep_interval can delete a weight checkpoint before the "
-                "evals consumes it when evals run slower than training - such steps are "
-                "skipped with a warning instead of evaluated.",
-                stacklevel=2,
-            )
+        if self.weight_broadcast is None:
+            if self.model.lora is not None or self.inference is None:
+                self.weight_broadcast = FileSystemWeightBroadcastConfig()
+            else:
+                self.weight_broadcast = NCCLWeightBroadcastConfig()
+        if self.weight_broadcast.type != "filesystem":
+            if self.weight_broadcast.type == "nixl":
+                raise ValueError("NIXL weight broadcast is not supported for SFT online evals.")
+            if self.model.lora is not None:
+                raise ValueError(
+                    "LoRA training is not yet supported with in-memory weight broadcast. "
+                    "Set weight_broadcast.type = 'filesystem'."
+                )
+            if self.eval.retrigger_on_resume:
+                raise ValueError("eval.retrigger_on_resume requires weight_broadcast.type = 'filesystem'.")
 
         if self.deployment.type == "multi_node":
-            # Decoupled deployment: the launcher submits a dedicated SLURM job running the
-            # inference pool (one engine per DP rank behind a router) plus the evals process.
+            # Dedicated nodes in the SFT allocation run the inference pool, router,
+            # env servers, and evals process.
             if self.inference is None:
                 raise ValueError(
-                    "Multi-node online evals require an [inference] block - the launcher submits "
-                    "a dedicated SLURM job running the inference pool and the evals process."
+                    "Multi-node online evals require an [inference] block - dedicated nodes in the "
+                    "SFT allocation run the inference pool and evals process."
                 )
             if self.deployment.num_infer_nodes < 1:
                 raise ValueError("Online evals on a multi-node deployment require deployment.num_infer_nodes >= 1.")
             if self.inference.router is None:
                 raise ValueError(
-                    "Multi-node online evals require an inference router - the eval job starts one "
+                    "Multi-node online evals require an inference router - the launcher starts one "
                     "router in front of the per-rank engines. Remove inference.router = 'None'."
                 )
             if self.inference.vllm.model != self.model.name:
@@ -398,17 +417,18 @@ class SFTConfig(BaseConfig):
                     f"deployment.gpus_per_node ({self.deployment.gpus_per_node}) must be divisible by "
                     f"inference.vllm.tensor_parallel_size ({self.inference.vllm.tensor_parallel_size})."
                 )
-            if self.inference.weight_broadcast.type != "filesystem":
-                raise ValueError(
-                    "Online evals reload weights from disk — inference.weight_broadcast.type must be 'filesystem'."
+            if self.weight_broadcast.type == "nccl":
+                self.weight_broadcast.inference_world_size = (
+                    self.deployment.num_infer_nodes * self.deployment.gpus_per_node
                 )
+            self.inference.weight_broadcast.type = self.weight_broadcast.type
             if self.max_steps is None:
                 warnings.warn(
                     "Online evals without max_steps: the evals process never sees a final checkpoint, "
-                    "so the eval SLURM job holds its allocation until its walltime.",
+                    "so the SFT SLURM job holds its allocation until its walltime.",
                     stacklevel=2,
                 )
-            # The client is wired at runtime by the eval sbatch script (the router and
+            # The client is wired at runtime by the SFT sbatch script (the router and
             # per-rank admin URLs are only known once SLURM assigns hosts).
             return self
 
@@ -450,10 +470,9 @@ class SFTConfig(BaseConfig):
             vllm.data_parallel_size = num_infer_gpus // vllm.tensor_parallel_size
         if vllm.api_server_count < vllm.data_parallel_size and not vllm.enable_lora:
             vllm.api_server_count = vllm.data_parallel_size
-        if self.inference.weight_broadcast.type != "filesystem":
-            raise ValueError(
-                "Online evals reload weights from disk — inference.weight_broadcast.type must be 'filesystem'."
-            )
+        if self.weight_broadcast.type == "nccl":
+            self.weight_broadcast.inference_world_size = vllm.data_parallel_size * vllm.tensor_parallel_size
+        self.inference.weight_broadcast.type = self.weight_broadcast.type
 
         host = self.inference.server.host or "localhost"
         client = self.eval.client
@@ -545,14 +564,8 @@ class SFTConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_lora_adapter_saving(self):
-        if self.ckpt and self.ckpt.weights and self.ckpt.weights.save_adapter_separately:
-            lora_enabled = self.model and self.model.lora
-            if not lora_enabled:
-                raise ValueError(
-                    "save_adapter_separately=True requires LoRA to be enabled. "
-                    "Set model.lora or disable save_adapter_separately."
-                )
+    def validate_scheduler_steps(self):
+        validate_scheduler(self.scheduler, self.max_steps)
         return self
 
     @model_validator(mode="after")

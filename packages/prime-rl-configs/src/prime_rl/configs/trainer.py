@@ -7,6 +7,7 @@ from pydantic import BeforeValidator, Field, model_validator
 from prime_rl.configs.monitors import MonitorsConfig
 from prime_rl.configs.shared import (
     BaseModelConfig,
+    BaseWeightBroadcastConfig,
     EnvVars,
     HeartbeatConfig,
     MetricsServerConfig,
@@ -15,12 +16,11 @@ from prime_rl.configs.shared import (
     TransportConfig,
     ZMQTransportConfig,
 )
-from prime_rl.utils.config import BaseConfig
+from prime_rl.utils.config import BaseConfig, default_output_dir
 
 # -- Shared trainer configs (used by both SFT and RL trainers) --
 
 AttnImplementation: TypeAlias = Literal["flash_attention_2", "flash_attention_3", "flash_attention_4", "auto"]
-EPCommBackend: TypeAlias = Literal["torch", "deepep"]
 
 
 class GCConfig(BaseConfig):
@@ -30,20 +30,13 @@ class GCConfig(BaseConfig):
 
 class ActivationCheckpointConfig(BaseConfig):
     mode: Literal["full", "selective"] = "full"
-    """``full`` checkpoints whole transformer blocks; ``selective`` checkpoints only the subcomponents listed in ``targets`` inside supported custom decoder layers."""
+    """Both modes checkpoint whole transformer blocks. ``selective`` additionally retains selected operations."""
 
     freq: int = Field(1, ge=1)
     """Apply activation checkpointing to every N layers."""
 
-    targets: list[str] = ["norm"]
-    """Selective checkpoint targets. ``norm`` checkpoints every norm module inside selected layers. ``attn_proj`` checkpoints projection-side attention work outside the kernel (input/output projections, attention-local norms, RoPE, gating, model-specific MLA projection helpers). ``mlp`` checkpoints the entire dense MLP forward (not for MoE). ``mla_up_proj`` checkpoints MLA Q/KV up-projection where supported. ``routed_experts`` checkpoints routed expert compute in MoE layers (including LatentMoE). ``linear_attn`` checkpoints non-softmax token mixers (NemotronH Mamba, Qwen3.5-MoE GatedDeltaNet, AFMoE sliding-window attention)."""
-
-    @model_validator(mode="after")
-    def validate_selective_targets(self):
-        self.targets = list(dict.fromkeys(self.targets))
-        if self.mode == "selective" and not self.targets:
-            raise ValueError("Selective activation checkpointing requires at least one target.")
-        return self
+    targets: list[str] | None = None
+    """Operator names or namespaces retained in selective mode. ``None`` uses the default targets; an explicit list replaces them."""
 
 
 class ActivationOffloadingConfig(BaseConfig):
@@ -122,7 +115,7 @@ class LoRAConfig(BaseConfig):
         "fc1_latent_proj",
         "fc2_latent_proj",
     ]
-    """Module names or regex patterns to apply LoRA to. Simple names (e.g. ``q_proj``) match any component in the module path; regex patterns match anywhere in the name. Names unknown to the current model are silently ignored, so defaults cover multiple architectures. NemotronH note: ``experts`` matches NonGatedGroupedExperts inside LatentMoE; ``fc1_latent_proj``/``fc2_latent_proj`` adapt the latent up/down projections. Add ``in_proj``/``out_proj`` to also LoRA Mamba."""
+    """Module names or regex patterns to apply LoRA to. Simple names (e.g. ``q_proj``) match any component in the module path; regex patterns match anywhere in the name. Names unknown to the current model are silently ignored, so defaults cover multiple architectures. NemotronH note: ``experts`` matches the ReLU² grouped experts; ``fc1_latent_proj``/``fc2_latent_proj`` adapt the latent projections. Add ``in_proj``/``out_proj`` to also LoRA Mamba."""
 
     modules_to_save: list[str] = []
     """Module names or regex patterns to keep fully trainable (not freeze). Same matching rules as ``target_modules``."""
@@ -150,7 +143,7 @@ _DEFAULT_FP8_IGNORE_PATTERNS: list[str] = [
     # in BF16 on the trainer while inference quantized it to FP8, causing
     # hidden-state drift before the MoE router.
     r"mlp\.gate\.",
-    "shared_expert_gate",  # Qwen3.5 MoE: nn.Linear(hidden, 1, bias=False)
+    r"shared_expert\.output_gate",  # Qwen3.5 MoE: nn.Linear(hidden, 1, bias=False)
     "eh_proj",
     "weights_proj",
     "in_proj_a",
@@ -160,19 +153,78 @@ _DEFAULT_FP8_IGNORE_PATTERNS: list[str] = [
 
 class FP8Config(BaseConfig):
     type: Literal["fp8"] = "fp8"
-    enable_grouped_gemm: bool = True
     ignore_patterns: list[str] = _DEFAULT_FP8_IGNORE_PATTERNS
+    """Dense linear module names excluded from DeepGEMM FP8 replacement."""
 
 
 class MXFP8Config(BaseConfig):
     type: Literal["mxfp8"] = "mxfp8"
     recipe: MXFP8Recipe = "mxfp8_rceil"
-    enable_grouped_gemm: bool = True
-    enable_a2a: bool = True
+    """MXFP8 recipe for dense linear modules."""
+
     ignore_patterns: list[str] = _DEFAULT_FP8_IGNORE_PATTERNS
+    """Dense linear module names excluded from torchao MXFP8 replacement."""
 
 
 QuantizationConfig: TypeAlias = Annotated[FP8Config | MXFP8Config, Field(discriminator="type")]
+
+
+class BF16MoEComputeConfig(BaseConfig):
+    """Run routed-expert grouped GEMMs in bfloat16."""
+
+    type: Literal["bf16"] = "bf16"
+
+
+class DeepGemmFP8MoEComputeConfig(BaseConfig):
+    """Run routed-expert grouped GEMMs with DeepGEMM FP8 kernels."""
+
+    type: Literal["deepgemm_fp8"] = "deepgemm_fp8"
+
+
+class MXFP8MoEComputeConfig(BaseConfig):
+    """Run routed-expert grouped GEMMs with Prime's vendored MXFP8 implementation."""
+
+    type: Literal["mxfp8"] = "mxfp8"
+    recipe: MXFP8Recipe = "mxfp8_rceil"
+    """MXFP8 expert-compute recipe."""
+
+
+MoEComputeConfig: TypeAlias = Annotated[
+    BF16MoEComputeConfig | DeepGemmFP8MoEComputeConfig | MXFP8MoEComputeConfig,
+    Field(discriminator="type"),
+]
+
+
+class TorchMoEDispatchConfig(BaseConfig):
+    """Dispatch and combine routed tokens with torch all-to-all collectives."""
+
+    type: Literal["torch"] = "torch"
+    transport: Literal["bf16", "mxfp8"] = "bf16"
+    """Wire format for routed activations and their reverse-path gradients."""
+
+
+class DeepEPMoEDispatchConfig(BaseConfig):
+    """Dispatch and combine routed tokens with DeepEP."""
+
+    type: Literal["deepep"] = "deepep"
+    num_sms: int = Field(20, ge=1)
+    """SMs allocated to DeepEP communication kernels."""
+
+    token_chunk_size: int | None = Field(None, ge=1)
+    """Optional chunk size used to pipeline dispatch with local expert compute."""
+
+
+MoEDispatchConfig: TypeAlias = Annotated[
+    TorchMoEDispatchConfig | DeepEPMoEDispatchConfig,
+    Field(discriminator="type"),
+]
+
+
+class MoERuntimeConfig(BaseConfig):
+    """Independent routed-expert compute and token-dispatch choices."""
+
+    compute: MoEComputeConfig = BF16MoEComputeConfig()
+    dispatch: MoEDispatchConfig = TorchMoEDispatchConfig()
 
 
 class ModelConfig(BaseModelConfig):
@@ -212,14 +264,8 @@ class ModelConfig(BaseModelConfig):
     ep: int | Literal["auto"] = "auto"
     """Expert parallelism degree for MoE layers. 1 disables EP. ``auto`` resolves to ``min(fsdp_island_size, 8)`` for MoE models (where ``fsdp_island_size = world_size // dp_replicate``), and to 1 for non-MoE models. Set an explicit integer to override."""
 
-    ep_comm_backend: EPCommBackend = "torch"
-    """Communication backend for expert parallelism. ``torch`` uses TorchTitan all-to-all collectives; ``deepep`` uses DeepEP custom kernels."""
-
-    deepep_num_sms: int = Field(20, ge=1)
-    """SMs allocated for DeepEP intranode dispatch/combine kernels. Also determines internode RDMA channel count (``num_channels = num_sms / 2``). Lower values leave more SMs for compute; higher values speed up dispatch/combine. The optimal value depends on EP degree and hardware. Only used when ``ep_comm_backend='deepep'``."""
-
-    deepep_token_chunk_size: int | None = Field(None, ge=1)
-    """Token chunk size for DeepEP MoE pipelining. When set, DeepEP dispatch for chunk i+1 is launched while experts compute chunk i. Only used when ``ep_comm_backend='deepep'``."""
+    moe: MoERuntimeConfig = MoERuntimeConfig()
+    """Routed-expert compute and token-dispatch runtime."""
 
     cp: int = 1
     """Context parallelism degree. 1 disables CP."""
@@ -238,9 +284,6 @@ class ModelConfig(BaseModelConfig):
 
     moe_router_dtype: Literal["bfloat16", "float32"] = "float32"
     """Compute dtype for MoE router gates. ``float32`` (default) keeps router gate weights in fp32 through forward and backward (exempt from FSDP bf16 parameter casting) and computes the gate GEMM and routing logits in fp32, matching models trained with fp32 routing (e.g. GLM-5.x via Megatron's ``--moe-router-dtype fp32``). ``bfloat16`` computes the gate GEMM in the model compute dtype. Router score functions (sigmoid/softmax) run in fp32 regardless. Only affects the custom MoE implementation; a no-op for non-MoE and HF-impl models."""
-
-    moe_use_grouped_mm: bool = True
-    """Use grouped mm for MoE layers. Requires compute capability ≥ 9.0."""
 
     quantization: QuantizationConfig | None = None
 
@@ -298,12 +341,6 @@ class ModelConfig(BaseModelConfig):
         return self
 
     @model_validator(mode="after")
-    def selective_ac_only_with_custom_impl(self):
-        if self.ac is not None and self.ac.mode == "selective" and self.impl not in ("custom", "auto"):
-            raise ValueError("Selective activation checkpointing requires model.impl='custom' or 'auto'")
-        return self
-
-    @model_validator(mode="after")
     def cpu_offload_mutual_exclusion(self):
         if self.fsdp_cpu_offload and (self.optim_cpu_offload or self.full_offload):
             raise ValueError("Cannot combine fsdp_cpu_offload with optimizer CPU offloading.")
@@ -328,19 +365,18 @@ class ModelConfig(BaseModelConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_ep_comm_backend(self):
-        if self.ep_comm_backend == "torch":
+    def validate_moe_runtime(self):
+        if self.ep == 1:
             return self
 
-        if isinstance(self.ep, int) and self.ep <= 1:
-            raise ValueError(f"model.ep_comm_backend='{self.ep_comm_backend}' requires model.ep > 1.")
-
-        return self
-
-    @model_validator(mode="after")
-    def mxfp8_only_with_torch_ep_backend(self):
-        if isinstance(self.quantization, MXFP8Config) and self.ep_comm_backend != "torch":
-            raise ValueError("MXFP8 quantization requires model.ep_comm_backend='torch'.")
+        compute = self.moe.compute
+        dispatch = self.moe.dispatch
+        if isinstance(dispatch, DeepEPMoEDispatchConfig):
+            if isinstance(compute, MXFP8MoEComputeConfig):
+                raise ValueError("MXFP8 expert compute does not support DeepEP dispatch.")
+        elif dispatch.transport == "mxfp8":
+            if not isinstance(compute, MXFP8MoEComputeConfig):
+                raise ValueError("MXFP8 transport requires model.moe.compute.type='mxfp8'.")
         return self
 
 
@@ -385,6 +421,28 @@ class CosineSchedulerConfig(BaseConfig):
 SchedulerConfig: TypeAlias = Annotated[
     ConstantSchedulerConfig | LinearSchedulerConfig | CosineSchedulerConfig, Field(discriminator="type")
 ]
+
+
+def validate_scheduler(scheduler: SchedulerConfig, max_steps: int | None) -> None:
+    """Check scheduler phases against max_steps so misconfigurations fail at config time."""
+    if isinstance(scheduler, LinearSchedulerConfig):
+        if scheduler.warmup_steps == 0 and scheduler.decay_steps == 0:
+            raise ValueError(
+                "Linear scheduler requires warmup_steps > 0 or decay_steps > 0 (use the constant scheduler instead)"
+            )
+        if scheduler.decay_steps > 0:
+            if max_steps is None:
+                raise ValueError("Must specify max_steps when using a linear scheduler with decay_steps > 0")
+            if scheduler.warmup_steps + scheduler.decay_steps > max_steps:
+                raise ValueError(
+                    f"warmup_steps ({scheduler.warmup_steps}) + decay_steps ({scheduler.decay_steps}) "
+                    f"must not exceed max_steps ({max_steps})"
+                )
+    if isinstance(scheduler, CosineSchedulerConfig):
+        if max_steps is None:
+            raise ValueError("Must specify max_steps when using a cosine scheduler")
+        if scheduler.warmup_steps >= max_steps:
+            raise ValueError(f"warmup_steps ({scheduler.warmup_steps}) must be less than max_steps ({max_steps})")
 
 
 class BaseOptimizerConfig(BaseConfig):
@@ -440,32 +498,12 @@ OptimizerConfig: TypeAlias = Annotated[
 ]
 
 
-class WeightCheckpointConfig(BaseConfig):
-    save_sharded: bool = True
-    """Save the weight checkpoint in sharded format."""
-
-    save_format: Literal["safetensors", "torch"] = "safetensors"
-    """Weight checkpoint serialization format."""
-
-    save_adapter_separately: bool = False
-    """Save LoRA adapters separately before merging into full model weights."""
-
-
 class CheckpointConfig(BaseConfig):
     output_dir: Path | None = None
-    """Override directory for checkpoints and weights. If set, checkpoints and weight snapshots are written here instead of under the trainer ``output_dir`` — useful for writing large checkpoints to a separate storage volume."""
+    """Override directory for checkpoints. If set, checkpoints are written here instead of under the trainer ``output_dir`` — useful for writing large checkpoints to a separate storage volume."""
 
     interval: int | None = Field(None, ge=1)
     """Interval at which to save the training checkpoint. If None, only checkpoints at the end of training."""
-
-    weights: WeightCheckpointConfig | None = WeightCheckpointConfig()
-    """Weight-checkpoint sub-configuration. If None, no HF-compatible weight checkpoints are written."""
-
-    skip_gather_master_weights: bool = False
-    """Skip gathering and saving HF-compatible weight checkpoints. Useful for large models where the gather is expensive and only DCP checkpoints are needed."""
-
-    weights_only: bool = False
-    """Save only weight checkpoints (no optimizer/scheduler state). Much faster and smaller than full checkpoints, but cannot resume training."""
 
     keep_last: int | None = Field(None, ge=1)
     """Keep at most this many recent step checkpoints on disk. If None, never clean old checkpoints based on recency."""
@@ -486,26 +524,10 @@ class CheckpointConfig(BaseConfig):
     """Skip loading the optimizer state from checkpoint."""
 
 
-class DefaultLossConfig(BaseConfig):
-    type: Literal["default"] = "default"
-
-    dppo_mask_low: float = Field(0.2, ge=0)
-    """Lower DPPO masking threshold."""
-
-    dppo_mask_high: float = Field(0.2, ge=0)
-    """Upper DPPO masking threshold."""
-
-    adv_tau: float = Field(1.0, ge=0)
-    """Temperature for the advantage term."""
-
-    kl_tau: float = Field(1e-3, ge=0)
-    """Temperature for the KL term."""
-
-
 class IPOLossConfig(BaseConfig):
     type: Literal["ipo"] = "ipo"
-    ipo_threshold: float = Field(0.1, ge=0)
-    """Upper DPPO masking threshold."""
+    eps: float = Field(0.1, ge=0)
+    """Maximum absolute probability change before a token is masked."""
 
     adv_tau: float = Field(1.0, ge=0)
     """Temperature for the advantage term."""
@@ -524,7 +546,7 @@ class CustomLossConfig(BaseConfig):
     """Kwargs forwarded to the loss function."""
 
 
-LossConfig: TypeAlias = Annotated[DefaultLossConfig | IPOLossConfig | CustomLossConfig, Field(discriminator="type")]
+LossConfig: TypeAlias = Annotated[IPOLossConfig | CustomLossConfig, Field(discriminator="type")]
 
 
 class FakeDataLoaderConfig(BaseConfig):
@@ -540,18 +562,8 @@ class DataLoaderConfig(BaseConfig):
     """Use a fake data loader sampling random micro-batches (for debugging)."""
 
 
-class BaseWeightBroadcastConfig(BaseConfig):
-    pass
-
-
 class FileSystemWeightBroadcastConfig(BaseWeightBroadcastConfig):
     type: Literal["filesystem"] = "filesystem"
-
-    save_sharded: bool = True
-    """Save the weight checkpoint in sharded format."""
-
-    save_format: Literal["safetensors", "torch"] = "safetensors"
-    """Weight checkpoint serialization format."""
 
 
 class InMemoryWeightBroadcastConfig(BaseWeightBroadcastConfig):
@@ -560,9 +572,6 @@ class InMemoryWeightBroadcastConfig(BaseWeightBroadcastConfig):
 
     port: int
     """Weight transfer port."""
-
-    timeout: int = 1200
-    """Weight transfer timeout in seconds."""
 
     # TODO: Should not be configurable, but auto-inferred
     inference_world_size: int = 1
@@ -588,12 +597,24 @@ class NIXLWeightBroadcastConfig(InMemoryWeightBroadcastConfig):
     session_id: str = "default"
     """ModelExpress session ID."""
 
+    overlap_transfer_and_replay: bool = False
+    """Allocate two staging arenas so inference can replay one weight group while receiving the next."""
+
 
 class MXRefitWeightBroadcastConfig(InMemoryWeightBroadcastConfig):
     type: Literal["mx_refit"] = "mx_refit"
 
     port: int = 8001
     """ModelExpress gRPC port."""
+
+    run_uid: str
+    """Per-run token shared with the orchestrator; see the shared mx_refit config.
+
+    Required rather than defaulted on purpose. Both sides derive version uids from
+    it, so two independently generated values would leave the orchestrator polling
+    a uid the trainer never created -- a startup hang rather than an error. Failing
+    at config parse is the cheaper failure.
+    """
 
 
 WeightBroadcastConfig: TypeAlias = Annotated[
@@ -612,7 +633,7 @@ class TrainerConfig(BaseConfig):
 
     data: DataLoaderConfig = DataLoaderConfig()
 
-    loss: LossConfig = DefaultLossConfig()
+    loss: LossConfig = IPOLossConfig()
     """Loss config for the rl loss component (see ``setup_rl_loss_fn``). The ce / ref_kl components are fixed and do not read this."""
 
     optim: OptimizerConfig = AdamWConfig()
@@ -636,8 +657,8 @@ class TrainerConfig(BaseConfig):
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``)."""
 
-    output_dir: Path = Path("outputs")
-    """Directory to write outputs to — checkpoints, weights, rollouts, and logs are written as subdirectories. Should be a persistent directory with enough disk space and unique per experiment running on a single node."""
+    output_dir: Path = Field(default_factory=default_output_dir)
+    """Directory to write outputs to — checkpoints, weights, rollouts, and logs are written as subdirectories. Should be a persistent directory with enough disk space and unique per experiment running on a single node. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     matmul_precision: Literal["highest", "high", "medium"] = "high"
     """Precision for float32 matrix multiplications. ``highest`` is full FP32 (required on ROCm/AMD GPUs to avoid catastrophic precision loss in softmax over large vocabularies). ``high`` enables TF32 on NVIDIA GPUs for a speedup with minor precision tradeoff. See ``torch.set_float32_matmul_precision``."""
@@ -674,7 +695,7 @@ class TrainerConfig(BaseConfig):
 
     @model_validator(mode="after")
     def deepep_disables_grad_clipping(self):
-        if self.model.ep_comm_backend == "deepep" and self.optim.max_norm is not None:
+        if self.model.ep != 1 and self.model.moe.dispatch.type == "deepep" and self.optim.max_norm is not None:
             warnings.warn(
                 "Gradient clipping is not compatible with DeepEP. "
                 "Automatically setting optim.max_norm to None (disabled).",
@@ -731,14 +752,8 @@ class TrainerConfig(BaseConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_lora_adapter_saving(self):
-        if self.ckpt and self.ckpt.weights and self.ckpt.weights.save_adapter_separately:
-            lora_enabled = self.model and self.model.lora
-            if not lora_enabled:
-                raise ValueError(
-                    "save_adapter_separately=True requires LoRA to be enabled. "
-                    "Set model.lora or disable save_adapter_separately."
-                )
+    def validate_scheduler_steps(self):
+        validate_scheduler(self.scheduler, self.max_steps)
         return self
 
     @model_validator(mode="after")
@@ -750,7 +765,15 @@ class TrainerConfig(BaseConfig):
     @model_validator(mode="after")
     def validate_lora_broadcast(self):
         if self.model.lora is not None and self.weight_broadcast.type in ("nccl", "nixl"):
-            raise ValueError("In-memory weight broadcast does not support LoRA yet.")
+            raise ValueError(
+                "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
+                "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from."
+            )
+        if self.model.lora is not None and self.model.lora.modules_to_save and self.data.fake is None:
+            raise ValueError(
+                "model.lora.modules_to_save cannot be served: the weight broadcast ships only the "
+                "adapter tensors, so fully-trained modules would silently diverge from inference."
+            )
         return self
 
     @model_validator(mode="after")

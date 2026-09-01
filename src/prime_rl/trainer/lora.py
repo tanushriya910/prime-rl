@@ -1,5 +1,5 @@
 import re
-from typing import Callable, Dict, List
+from typing import Callable, List
 
 import torch
 import torch.nn as nn
@@ -18,7 +18,7 @@ from prime_rl.trainer.models.layers.lora.multi_moe import (
     MultiLoRAGroupedExperts,
     MultiLoRANonGatedGroupedExperts,
 )
-from prime_rl.trainer.models.layers.moe import GptOssGroupedExperts, GroupedExperts, NonGatedGroupedExperts
+from prime_rl.trainer.models.layers.moe import GroupedExperts
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import get_logger
 
@@ -54,14 +54,6 @@ class LoRAState:
     def register_module(self, prefix: str, module: MultiLoRAModule) -> None:
         """Register an adapted module with its FQN prefix (e.g. "model.layers.0.self_attn.q_proj")."""
         self._modules.append((prefix, module))
-
-    def named_adapter_parameters(self) -> list[tuple[str, nn.Parameter]]:
-        """Named parameters of the adapter across all registered modules."""
-        params = []
-        for prefix, module in self._modules:
-            for name, param in module.named_parameters_for_adapter(0):
-                params.append((f"{prefix}.{name}.weight", param))
-        return params
 
     def adapter_state_dict(self) -> dict[str, torch.Tensor]:
         """Adapter-only state dict, converted for HF compatibility when a converter is registered."""
@@ -164,8 +156,8 @@ def _find_target_modules(model: nn.Module, target_patterns: List[str]) -> List[s
     target_modules = []
 
     for name, module in model.named_modules():
-        # Check if module is Linear or one of the supported expert classes
-        if not isinstance(module, (nn.Linear, GroupedExperts, NonGatedGroupedExperts, GptOssGroupedExperts)):
+        # Check if module is Linear or a supported expert class
+        if not isinstance(module, (nn.Linear, GroupedExperts)):
             continue
 
         for pattern in target_patterns:
@@ -232,6 +224,9 @@ def apply_lora_to_model(model: nn.Module, config: LoRAConfig) -> None:
     lora_state = setup_lora_state(config, torch.device("cuda", get_world().local_rank))
     if isinstance(model, PreTrainedModelPrimeRL):
         lora_state.register_adapter_state_dict_converter(type(model).convert_adapter_to_hf)
+    uses_gpt_oss_moe_adapter = (
+        isinstance(model, PreTrainedModelPrimeRL) and getattr(model.config, "model_type", None) == "gpt_oss"
+    )
 
     from torch.distributed.fsdp import FSDPModule
 
@@ -241,7 +236,7 @@ def apply_lora_to_model(model: nn.Module, config: LoRAConfig) -> None:
         )
         raise RuntimeError("Cannot apply LoRA to FSDP-wrapped model. Apply LoRA before setup_fsdp().")
 
-    logger.debug(f"Applying LoRA to model: {model} for {config.target_modules}")
+    logger.debug(f"Applying LoRA to {type(model).__name__} (target_modules={config.target_modules})")
     target_modules = _find_target_modules(model, config.target_modules)
     logger.debug(
         f"Found {len(target_modules)} target modules for LoRA: {target_modules[:10]} ... {target_modules[-10:]}"
@@ -264,25 +259,13 @@ def apply_lora_to_model(model: nn.Module, config: LoRAConfig) -> None:
             )
         # Handle GroupedExperts (MoE)
         elif isinstance(base_module, GroupedExperts):
-            lora_module = MultiLoRAGroupedExperts(
-                base_layer=base_module,
-                rank=config.rank,
-                n_adapters=1,
-                alpha=config.alpha,
-                dropout=config.dropout,
-            )
-        # Handle NonGatedGroupedExperts (relu2 experts used by NemotronH's LatentMoE)
-        elif isinstance(base_module, NonGatedGroupedExperts):
-            lora_module = MultiLoRANonGatedGroupedExperts(
-                base_layer=base_module,
-                rank=config.rank,
-                n_adapters=1,
-                alpha=config.alpha,
-                dropout=config.dropout,
-            )
-        # Handle GptOssGroupedExperts (gpt-oss fused gate_up + biases)
-        elif isinstance(base_module, GptOssGroupedExperts):
-            lora_module = MultiLoRAGptOssGroupedExperts(
+            if uses_gpt_oss_moe_adapter:
+                wrapper = MultiLoRAGptOssGroupedExperts
+            elif base_module.gate_proj is not None:
+                wrapper = MultiLoRAGroupedExperts
+            else:
+                wrapper = MultiLoRANonGatedGroupedExperts
+            lora_module = wrapper(
                 base_layer=base_module,
                 rank=config.rank,
                 n_adapters=1,
@@ -292,7 +275,7 @@ def apply_lora_to_model(model: nn.Module, config: LoRAConfig) -> None:
         else:
             logger.warning(
                 f"Module {module_name} is type {type(base_module).__name__}, "
-                f"expected nn.Linear, GroupedExperts, NonGatedGroupedExperts, or GptOssGroupedExperts. Skipping."
+                "expected nn.Linear or GroupedExperts. Skipping."
             )
             continue
 
@@ -326,23 +309,6 @@ def has_lora_layers(model: nn.Module) -> bool:
         if isinstance(module, MultiLoRAModule):
             return True
     return False
-
-
-def clean_lora_state_dict(state_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-    """Remove LoRA parameters and fix LoRA base layer key names for HF compatibility."""
-    clean_state_dict = {}
-
-    for key, value in state_dict.items():
-        if "lora_A" in key or "lora_B" in key:
-            continue
-
-        if ".base_layer." in key:
-            new_key = key.replace(".base_layer.", ".")
-            clean_state_dict[new_key] = value
-        else:
-            clean_state_dict[key] = value
-
-    return clean_state_dict
 
 
 def save_lora_config(model: nn.Module, save_path, rank: int, alpha: float, dropout: float) -> None:

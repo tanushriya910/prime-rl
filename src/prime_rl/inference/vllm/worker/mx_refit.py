@@ -1,14 +1,15 @@
 from typing import TYPE_CHECKING, cast
 
 import torch
-from torch.nn import Module
-
 from modelexpress_rl import (
     ModelExpressGeneratorClient,
     ModelExpressGeneratorConfig,
     VllmGeneratorContext,
     WeightVersionRef,
 )
+from torch.nn import Module
+
+from prime_rl.transports.weights.mx_rdma import apply_rdma_defaults
 
 # Type hints for the Worker class without extending it at runtime, as required by
 # the vLLM worker-extension mechanism.
@@ -34,9 +35,13 @@ class MXRefitUpdateWorker(Worker):
 
         hf_config = self.model_runner.model_config.hf_config
         conversion_chain = get_custom_causal_lm_cls(hf_config).conversion_chain(hf_config)
-        convert_native_to_hf = (
-            (lambda sd: apply_prime_to_hf(sd, conversion_chain)) if conversion_chain else None
-        )
+        convert_native_to_hf = (lambda sd: apply_prime_to_hf(sd, conversion_chain)) if conversion_chain else None
+        # The receiver side is where rail convergence actually bites: every
+        # inference worker on a node is a separate process pulling concurrently,
+        # and they will pick the same NIC unless something assigns them globally.
+        # Must precede client construction - the pin is read when the NIXL agent
+        # initialises.
+        apply_rdma_defaults()
         self._generator = ModelExpressGeneratorClient.initialize(
             ModelExpressGeneratorConfig(
                 engine_context=VllmGeneratorContext(
